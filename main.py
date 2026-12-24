@@ -7,6 +7,7 @@ from cogs import add_core_cogs
 from managers.inventory import InventoryManager
 from managers.expedition import ExpeditionManager
 from managers.economy import EconomyManager
+from managers.jobs import JobManager
 from bets import BetCommands, BetManager
 from views import GetStarted
  
@@ -21,6 +22,10 @@ async def on_ready():
     await DatabaseManager.init_database()
     await ExpeditionManager.load_all()
     await ItemManager.load_all()
+    await JobManager.load_all()
+    await DatabaseManager.add_column_to_table("database.db","users", "job", "TEXT")
+    await DatabaseManager.add_column_to_table("database.db","last_used", "job", "TIMESTAMP")
+    await DatabaseManager.add_column_to_table("database.db","last_used", "resign_cooldown", "TIMESTAMP")
 
     await add_core_cogs(client)  
     await client.add_cog(BetCommands(client))  

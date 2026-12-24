@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Job:
-    id: int 
+    job_id: str 
     name: str 
     salary: int 
     cooldown: int
