@@ -1,97 +1,24 @@
-import discord, json, aiosqlite, datetime, random, aiofiles
-from dataclasses import dataclass
+import aiofiles
+import aiosqlite
+import datetime
+import json
+import random
+
+import discord
 from discord import app_commands
 from discord.ext import commands
-from user_manager import UserManager
-from typing import Optional, List, Dict
-from economy_manager import EconomyManager
-from database_manager import DatabaseManager
-from knowledge_manager import KnowledgeManager
-from level_manager import LevelManager
-from buttons import Quiz
-from commands import get_started
 
-@dataclass
-class Job:
-    job_id: str 
-    name: str 
-    salary: int 
-    cooldown: int
-    required_level: int  
-    required_knowledge: dict 
+from cogs.shared import get_started
+from managers.database import DatabaseManager
+from managers.economy import EconomyManager
+from managers.jobs import JobManager
+from managers.knowledge import KnowledgeManager
+from managers.level import LevelManager
+from managers.user import UserManager
+from views import JobList, JobResign, Quiz
 
 
-class JobManager:
-    jobs: Dict[str, Dict] = {}
-    
-    @classmethod
-    async def load_all(cls):
-        path = "jobs.json"
-        
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            for job_data in data:
-                job_id = str(job_data["job_id"])
-                cls.jobs[job_id] = job_data
-
-        except json.JSONDecodeError as e:
-            print(f"[ERROR] Error in {path}: {e}")  
-        except Exception as e:
-            print(f"[ERROR] Could not load {path}: {e}")
-            
-        print("Successfully loaded all jobs!")
-     
-    
-    @classmethod
-    async def get_job(cls, job_id: str) -> Optional[Job]:
-        job_dict = cls.jobs.get(job_id)
-        
-        if job_dict:
-            return Job(
-                job_id = job_dict["job_id"],
-                name = job_dict["name"],
-                salary = job_dict["salary"],
-                cooldown = job_dict["cooldown"],
-                required_level = job_dict["required_level"],
-                required_knowledge =job_dict["required_knowledge"]
-            )
-        return None
-    
-    @classmethod
-    async def get_all_jobs(cls) -> List[Job]:
-        """Holt alle verfügbaren jobs"""
-        return [await cls.get_job(job["job_id"]) for job in cls.jobs.values()]
-    
-
-class JobResign(discord.ui.View):
-    def __init__(self, interaction):
-        super().__init__()
-        self.interaction = interaction
-
-    @discord.ui.button(label="Resign", style=discord.ButtonStyle.danger)
-    async def resign(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.interaction.user.id:
-            await interaction.response.send_message("You are not the player.", ephemeral=True, delete_after=5.0)
-            return
-
-        now = datetime.datetime.now()
-        cooldown_until = now + datetime.timedelta(days=1)
-        cooldown_str = cooldown_until.strftime("%Y-%m-%d %H:%M:%S.%f")
-        
-        async with aiosqlite.connect("database.db") as db:
-            cursor = await db.cursor()
-            await cursor.execute("UPDATE users SET job=NULL WHERE user_id=?", (interaction.user.id,))
-            await cursor.execute("UPDATE last_used SET resign_cooldown=?, job=NULL WHERE user_id=?", (cooldown_str, interaction.user.id))
-            await db.commit()
-
-        embed = discord.Embed(title="Job resignation successful", description="You have successfully resigned from your job.", color=discord.Color.orange())
-        embed.set_footer(text="If you want to apply for a new job, use /work apply")
-        await interaction.response.edit_message(embed=embed, view=None)
-
-
-class JobCommands(commands.Cog):
+class WorkCommands(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.work_group = app_commands.Group(name="work", description="Job related commands")
@@ -106,7 +33,7 @@ class JobCommands(commands.Cog):
             app_commands.Choice(name=job["name"], value=job["job_id"])
             for job in JobManager.jobs.values()
             if current.lower() in job["name"].lower()
-        ][:25]  # Discord erlaubt max. 25 Vorschläge
+        ][:25]  # Discord allows max. 25 choices
 
     @app_commands.autocomplete(job=job_autocomplete)
     async def work_apply(self, interaction: discord.Interaction, job: str):
@@ -300,7 +227,7 @@ class JobCommands(commands.Cog):
         bonus_money = int(job.salary * 0.20) if quiz_category else 0
 
         if quiz_category:
-            async with aiofiles.open("study_questions.json", "r", encoding="UTF-8") as file:
+            async with aiofiles.open("data/study_questions.json", "r", encoding="UTF-8") as file:
                 content = await file.read()
                 questions = json.loads(content)
                 questions = [q for q in questions if q["category"] == quiz_category]
@@ -426,141 +353,3 @@ class JobCommands(commands.Cog):
 
         await interaction.response.send_message(embed=embed)
         await DatabaseManager.update_cmd_used(interaction.user.id)
-        
-class JobList(discord.ui.View):
-    def __init__(self, interaction, current_job_id=None, page=1, timeout=300):
-        super().__init__(timeout=timeout)
-        self.interaction = interaction
-        self.current_job_id = current_job_id
-        self.cur_page = page
-        
-    async def get_embed(self):
-        self.jobs = await JobManager.get_all_jobs()
-
-        user_level, _ = await LevelManager.get_lvl_exp(self.interaction.user.id)
-        user_knowledge = await KnowledgeManager.get_knowledge(self.interaction.user.id)
-
-        total_pages = max(1, (len(self.jobs)+3)//4)
-            
-        embed = discord.Embed(title="Available Jobs", description="Here are the jobs you can apply for:", color=discord.Color.from_str("#607bff"))
-        embed.set_footer(text=f"Page {self.cur_page}/{total_pages} | Use /work apply to apply for a job")
-        start_idx = (self.cur_page - 1) * 4
-        end_idx = start_idx + 4
-
-        for job in self.jobs[start_idx:end_idx]:
-            requirements_list = []
-            requirements_met = True
-
-            # get level requirement
-            requirement_str = f"\n ┌─ Level: `{job.required_level}`"
-            if user_level >= job.required_level:
-                requirement_str += " - `✅`"
-            else:
-                requirement_str += " - `❌`"     
-                requirements_met = False
-
-            requirements_list.append(requirement_str)
-
-
-            # get knowledge requirements
-            for category, required_rank in job.required_knowledge.items():
-                display_req = required_rank.capitalize()
-                requirement_str = f" ├─ Knowledge in `{category.capitalize()}`: `{display_req}`"
-                
-                numeric_req = KnowledgeManager.KNOWLEDGE_THRESHOLDS.get(required_rank, 0)
-                user_knowledge_value = user_knowledge.get(category, 0)
-
-                if user_knowledge_value >= numeric_req:
-                    requirement_str += " - `✅`"
-                else:
-                    requirement_str += " - `❌`"    
-                    requirements_met = False
-
-                requirements_list.append(requirement_str)
-                
-
-            requirements = "\n".join(requirements_list) if requirements_list else "None"
-            cooldown = f"Cooldown: `{job.cooldown} min`"
-
-            req_met = "└─ `✅` Available" if requirements_met else "└─ `❌` Not available"
-
-            if job.job_id == self.current_job_id:
-                req_met = "└─ `🟦` Current Employment" 
-
-            embed.add_field(
-                name=f"{job.name}",
-                value=(
-                    f"💰 Salary: `{job.salary:,}$`\n"
-                    f"⏰ {cooldown}\n"
-                    f"📋 Requirements: {requirements}\n"
-                    f"{req_met}"),
-                inline=False
-            )
-            
-        return embed
-
-    async def on_timeout(self):
-        try:
-            embed = await self.get_embed()
-            await self.interaction.edit_original_response(embed=embed, view=None)
-        except Exception:
-            pass
-
-    @discord.ui.button(emoji="⏮", style=discord.ButtonStyle.secondary, disabled=False)
-    async def first_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.interaction.user.id != interaction.user.id:
-            await interaction.response.send_message(f"Only {self.interaction.user.name} can use these buttons", ephemeral=True)
-            return
-       
-        self.cur_page = 1
-
-        view = JobList(self.interaction, self.current_job_id, self.cur_page)
-        embed = await view.get_embed()
-        await interaction.response.edit_message(embed=embed, view=view)
-
-    @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary, disabled=False)
-    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.interaction.user.id != interaction.user.id:
-            await interaction.response.send_message(f"Only {self.interaction.user.name} can use these buttons", ephemeral=True)
-            return
-       
-        if self.cur_page > 1:
-            self.cur_page -= 1
-
-            view = JobList(self.interaction, self.current_job_id, self.cur_page)
-            embed = await view.get_embed()
-            await interaction.response.edit_message(embed=embed, view=view)
-       
-        else:
-            await interaction.response.defer()
-
-    @discord.ui.button(emoji="▶", style=discord.ButtonStyle.secondary, disabled=False)
-    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.interaction.user.id != interaction.user.id:
-            await interaction.response.send_message(f"Only {self.interaction.user.name} can use these buttons", ephemeral=True)
-            return
-       
-        total_pages = max(1, (len(self.jobs)+3)//4)
-       
-        if self.cur_page < total_pages:
-            self.cur_page += 1
-
-            view = JobList(self.interaction, self.current_job_id, self.cur_page)
-            embed = await view.get_embed()
-            await interaction.response.edit_message(embed=embed, view=view)
-       
-        else:
-            await interaction.response.defer()
-
-    @discord.ui.button(emoji="⏭", style=discord.ButtonStyle.secondary, disabled=False)
-    async def last_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.interaction.user.id != interaction.user.id:
-            await interaction.response.send_message(f"Only {self.interaction.user.name} can use these buttons", ephemeral=True)
-            return
-        
-        total_pages = max(1, (len(self.jobs)+3)//4)
-        self.cur_page = total_pages
-
-        view = JobList(self.interaction, self.current_job_id, self.cur_page)
-        embed = await view.get_embed()
-        await interaction.response.edit_message(embed=embed, view=view)

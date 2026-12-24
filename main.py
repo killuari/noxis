@@ -1,15 +1,15 @@
 import discord, os
 from discord.ext import commands
 from dotenv import load_dotenv
-from items import *
-from database_manager import DatabaseManager
-from commands import BasicCommands
-from buttons import *
-from inventory_manager import InventoryManager
-from expedition_manager import ExpeditionManager
-from economy_manager import EconomyManager
+from managers.items import ItemManager
+from managers.database import DatabaseManager
+from cogs import add_core_cogs
+from managers.inventory import InventoryManager
+from managers.expedition import ExpeditionManager
+from managers.economy import EconomyManager
+from managers.jobs import JobManager
 from bets import BetCommands, BetManager
-from jobs import JobCommands, JobManager
+from views import GetStarted
  
 intents = discord.Intents.all()
 client = commands.Bot(command_prefix="=", intents=intents)
@@ -26,9 +26,9 @@ async def on_ready():
     await DatabaseManager.add_column_to_table("database.db","users", "job", "TIMESTAMP")
     await DatabaseManager.add_column_to_table("database.db","last_used", "job", "TIMESTAMP")
     await DatabaseManager.add_column_to_table("database.db","last_used", "resign_cooldown", "TIMESTAMP")
-    await client.add_cog(BasicCommands(client))  
-    await client.add_cog(BetCommands(client))
-    await client.add_cog(JobCommands(client))  
+
+    await add_core_cogs(client)  
+    await client.add_cog(BetCommands(client))  
     await client.tree.sync()
 
 @client.event
