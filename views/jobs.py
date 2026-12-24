@@ -3,6 +3,8 @@ import datetime
 import aiosqlite
 import discord
 
+from managers.database import DatabaseManager
+from managers.economy import EconomyManager
 from managers.jobs import JobManager
 from managers.knowledge import KnowledgeManager
 from managers.level import LevelManager
@@ -32,6 +34,75 @@ class JobResign(discord.ui.View):
         embed = discord.Embed(title="Job resignation successful", description="You have successfully resigned from your job.", color=discord.Color.orange())
         embed.set_footer(text="If you want to apply for a new job, use /work apply")
         await interaction.response.edit_message(embed=embed, view=None)
+
+
+class WorkQuiz(discord.ui.View):
+    """Bonus question of a work shift. The cooldown is already set when this view is sent."""
+
+    def __init__(self, interaction, job, answer_choices, answer, bonus, next_shift, *, timeout=25):
+        super().__init__(timeout=timeout)
+        self.interaction = interaction
+        self.job = job
+        self.answer = answer
+        self.bonus = bonus
+        self.next_shift = next_shift
+        self.finished = False
+
+        for choice in answer_choices:
+            button = discord.ui.Button(label=choice, style=discord.ButtonStyle.primary)
+            button.callback = self.handle_choice(choice)
+            self.add_item(button)
+
+    def handle_choice(self, choice):
+        async def answer_question(interaction: discord.Interaction):
+            if choice == self.answer:
+                description = (
+                    f"**Salary:** `{self.job.salary:,}$`\n"
+                    f"**Bonus:** `{self.bonus:,}$`\n"
+                    f"**Total:** `{self.job.salary + self.bonus:,}$`\n\n"
+                    f"You worked as a **{self.job.name}** and earned extra for answering the quiz correctly!"
+                )
+                await self.finish(interaction, description, discord.Color.green(), bonus=self.bonus)
+            else:
+                await self.finish(interaction, self.salary_text("❌ You answered the quiz incorrectly and received no bonus."))
+
+        return answer_question
+
+    def salary_text(self, reason):
+        return f"You worked as a **{self.job.name}** and earned **{self.job.salary:,}$**.\n\n{reason}"
+
+    async def finish(self, interaction, description, color=None, bonus=0):
+        """Pays the shift exactly once. interaction is None if the quiz timed out."""
+        if interaction and interaction.user.id != self.interaction.user.id:
+            await interaction.response.send_message("You are not the player.", ephemeral=True, delete_after=5.0)
+            return
+
+        if self.finished:
+            if interaction:
+                await interaction.response.defer()
+            return
+
+        self.finished = True
+        self.stop()
+
+        user_id = self.interaction.user.id
+        await EconomyManager.add_money(user_id, self.job.salary + bonus)
+        await DatabaseManager.update_cmd_used(user_id)
+
+        embed = discord.Embed(title="Work Shift Complete!", description=description, color=color or discord.Color.yellow())
+        embed.add_field(name="Next shift available", value=f"<t:{int(self.next_shift.timestamp())}:R>", inline=True)
+
+        if interaction:
+            await interaction.response.edit_message(embed=embed, view=None)
+        else:
+            await self.interaction.edit_original_response(embed=embed, view=None)
+
+    async def on_timeout(self):
+        await self.finish(None, self.salary_text("⏰ Time's up! You received no bonus."))
+
+    @discord.ui.button(label="No Bonus", style=discord.ButtonStyle.secondary, emoji="❌", row=2)
+    async def no_bonus(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.finish(interaction, self.salary_text("⏭ You skipped the bonus question."))
 
 
 class JobList(discord.ui.View):

@@ -15,7 +15,7 @@ from managers.jobs import JobManager
 from managers.knowledge import KnowledgeManager
 from managers.level import LevelManager
 from managers.user import UserManager
-from views import JobList, JobResign, Quiz
+from views import JobList, JobResign, WorkQuiz
 
 
 class WorkCommands(commands.Cog):
@@ -88,11 +88,21 @@ class WorkCommands(commands.Cog):
         job = await JobManager.get_job(job)
         
         if not job:
-            await interaction.response.send_message("Job does not exist.", ephemeral=True)
+            embed = discord.Embed(
+                title="Job not found",
+                description="Job does not exist.",
+                color=discord.Color.red()
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         if user_level < job.required_level:
-            await interaction.response.send_message(f"You need at least level {job.required_level} for this job.", ephemeral=True)
+            embed = discord.Embed(
+                title="Requirements not met",
+                description=f"You need at least level {job.required_level} for this job.",
+                color=discord.Color.red()
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         missing = []
@@ -106,7 +116,12 @@ class WorkCommands(commands.Cog):
                 missing.append(f"{category.capitalize()}: {display_rank}")
 
         if missing:
-            await interaction.response.send_message(f"You need these ranks in the following categories: {', '.join(missing)}", ephemeral=True)
+            embed = discord.Embed(
+                title="Requirements not met",
+                description=f"You need these ranks in the following categories: {', '.join(missing)}",
+                color=discord.Color.red()
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         async with aiosqlite.connect("database.db") as db:
@@ -193,163 +208,61 @@ class WorkCommands(commands.Cog):
                     title="Job not found", description="Your job could not be found. Please contact an admin.", color=discord.Color.red()), ephemeral=True)
                 return
 
-            await cursor.execute("SELECT job FROM last_used WHERE user_id=?", (interaction.user.id,))
-            result = await cursor.fetchone()
-            last_job = result[0] if result else None
-            claim_available = False
-
-            if result is None or last_job is None:
-                claim_available = True
-                
-            else:
-                last_job_dt = datetime.datetime.strptime(last_job, "%Y-%m-%d %H:%M:%S.%f")
-                claim_available = current_time >= (last_job_dt + datetime.timedelta(minutes=job.cooldown))
-
-            if not claim_available:
-                next_time = last_job_dt + datetime.timedelta(minutes=job.cooldown)
-                timestamp = int(next_time.timestamp())
-                embed = discord.Embed(
-                    title="⏰ Work Cooldown",
-                    description=f"You need to wait before your next shift!\nNext available: <t:{timestamp}:R>",
-                    color=discord.Color.red()
-                )
-                await interaction.response.send_message(embed=embed)
-                return
-
-        knowledge_categories = []
-        for cat, val in job.required_knowledge.items():
-            req_lower = val.lower()
-            numeric_req = KnowledgeManager.KNOWLEDGE_THRESHOLDS[req_lower]
-
-            if numeric_req:
-                knowledge_categories.append(cat)
-        quiz_category = knowledge_categories[0] if knowledge_categories else None
-        bonus_money = int(job.salary * 0.20) if quiz_category else 0
+        # Load the bonus question before claiming the shift, so an error here doesn't cost the cooldown
+        quiz_category = next(
+            (category for category, rank in job.required_knowledge.items() if KnowledgeManager.KNOWLEDGE_THRESHOLDS[rank.lower()]),
+            None
+        )
+        question = None
 
         if quiz_category:
             async with aiofiles.open("data/study_questions.json", "r", encoding="UTF-8") as file:
-                content = await file.read()
-                questions = json.loads(content)
-                questions = [q for q in questions if q["category"] == quiz_category]
-                if questions:
-                    question = random.choice(questions)
-                    q_text = question["question"]
-                    answer_choices = question["options"]
-                    answer = question["correct"]
-                    
-                    view = Quiz(
-                        interaction.user.id,
-                        q_text,
-                        answer_choices,
-                        answer,
-                        quiz_category,
-                        interaction,
-                        timeout=25
-                    )
+                questions = [q for q in json.loads(await file.read()) if q["category"] == quiz_category]
 
-                    new_shift_time = datetime.datetime.now()
+            if questions:
+                question = random.choice(questions)
 
-                    for item in view.children:
-                        if isinstance(item, discord.ui.Button):
-                            async def wrapped_callback(inter, orig_callback=item.callback, label=item.label):
-                                if inter.user.id != interaction.user.id:
-                                    await inter.response.send_message("You are not the player.", ephemeral=True, delete_after=5.0)
-                                    return
-                                
-                                view.stop()
-                                
-                                if label == answer:
-                                    async with aiosqlite.connect("database.db") as db:
-                                        cursor = await db.cursor()
-                                        await EconomyManager.add_money(inter.user.id, job.salary + bonus_money)
-                                        now_str = new_shift_time.strftime("%Y-%m-%d %H:%M:%S.%f")
-                                        await cursor.execute("UPDATE last_used SET job=? WHERE user_id=?", (now_str, inter.user.id))
-                                        await db.commit()
+        # The cooldown starts here and not when the question is answered
+        if not await JobManager.claim_shift(interaction.user.id, job, current_time):
+            async with aiosqlite.connect("database.db") as db:
+                cursor = await db.execute("SELECT job FROM last_used WHERE user_id=?", (interaction.user.id,))
+                last_shift = datetime.datetime.strptime((await cursor.fetchone())[0], "%Y-%m-%d %H:%M:%S.%f")
 
-                                    embed = discord.Embed(
-                                        title="Work Shift Complete!",
-                                        description=(
-                                            f"**Salary:** `{job.salary:,}$`\n"
-                                            f"**Bonus:** `{bonus_money:,}$`\n"
-                                            f"**Total:** `{job.salary + bonus_money:,}$`\n\n"
-                                            f"You worked as a **{job.name}** and earned extra for answering the quiz correctly!"
-                                        ),
-                                        color=discord.Color.green()
-                                    )
-                                    embed.add_field(name="Next shift available", value=f"<t:{int((new_shift_time + datetime.timedelta(minutes=job.cooldown)).timestamp())}:R>", inline=True)
-                                    await inter.response.edit_message(embed=embed, view=None)
-                                    await DatabaseManager.update_cmd_used(inter.user.id)
-                                    
-                                else:
-                                    async with aiosqlite.connect("database.db") as db:
-                                        cursor = await db.cursor()
-                                        await EconomyManager.add_money(inter.user.id, job.salary)
-                                        now_str = new_shift_time.strftime("%Y-%m-%d %H:%M:%S.%f")
-                                        await cursor.execute("UPDATE last_used SET job=? WHERE user_id=?", (now_str, inter.user.id))
-                                        await db.commit()
+            timestamp = int((last_shift + datetime.timedelta(minutes=job.cooldown)).timestamp())
+            embed = discord.Embed(
+                title="⏰ Work Cooldown",
+                description=f"You need to wait before your next shift!\nNext available: <t:{timestamp}:R>",
+                color=discord.Color.red()
+            )
+            await interaction.response.send_message(embed=embed)
+            return
 
-                                    embed = discord.Embed(
-                                        title="Work Shift Complete!",
-                                        description=f"You worked as a **{job.name}** and earned **{job.salary:,}$**.\n\n❌ You answered the quiz incorrectly and received no bonus.",
-                                        color=discord.Color.yellow()
-                                    )
-                                    embed.add_field(name="Next shift available", value=f"<t:{int((new_shift_time + datetime.timedelta(minutes=job.cooldown)).timestamp())}:R>", inline=True)
-                                    await inter.response.edit_message(embed=embed, view=None)
-                                    await DatabaseManager.update_cmd_used(inter.user.id)
-                            item.callback = wrapped_callback
+        next_shift = current_time + datetime.timedelta(minutes=job.cooldown)
 
-                    for item in view.children:
-                        if isinstance(item, discord.ui.Button) and getattr(item, "label", None) == "No Bonus":
-                            async def no_bonus_callback(inter):
-                                if inter.user.id != interaction.user.id:
-                                    await inter.response.send_message("You are not the player.", ephemeral=True, delete_after=5.0)
-                                    return
-                                
-                                view.stop()
-                                
-                                new_shift_time = datetime.datetime.now()
-                                async with aiosqlite.connect("database.db") as db:
-                                    cursor = await db.cursor()
-                                    await EconomyManager.add_money(inter.user.id, job.salary)
-                                    now_str = new_shift_time.strftime("%Y-%m-%d %H:%M:%S.%f")
-                                    await cursor.execute("UPDATE last_used SET job=? WHERE user_id=?", (now_str, inter.user.id))
-                                    await db.commit()
+        if question:
+            answer_choices = question["options"]
+            view = WorkQuiz(interaction, job, answer_choices, question["correct"], int(job.salary * 0.20), next_shift)
+            embed = discord.Embed(
+                title=f"🧑‍💼 Work Shift: {job.name}",
+                description=f"Answer this question from your required knowledge category (**{quiz_category.capitalize()}**) for a **bonus**!\n\n❓ {question['question']}",
+                color=discord.Color.from_str("#607bff")
+            )
+            embed.add_field(
+                name="Options",
+                value=f"A) {answer_choices[0]}\nB) {answer_choices[1]}\nC) {answer_choices[2]}\nD) {answer_choices[3]}",
+                inline=False
+            )
+            await interaction.response.send_message(embed=embed, view=view)
+            return
 
-                                embed = discord.Embed(
-                                    title="Work Shift Complete!",
-                                    description=f"You worked as a **{job.name}** and earned **{job.salary:,}$**.\n\n⏭ You skipped the bonus question.",
-                                    color=discord.Color.yellow()
-                                )
-                                embed.add_field(name="Next shift available", value=f"<t:{int((new_shift_time + datetime.timedelta(minutes=job.cooldown)).timestamp())}:R>", inline=True)
-                                await inter.response.edit_message(embed=embed, view=None)
-                                await DatabaseManager.update_cmd_used(inter.user.id)
-                            item.callback = no_bonus_callback
-
-                    await interaction.response.send_message(
-                        embed=discord.Embed(
-                            title=f"🧑‍💼 Work Shift: {job.name}",
-                            description=f"Answer this question from your required knowledge category (**{quiz_category.capitalize()}**) for a **bonus**!\n\n❓ {q_text}",
-                            color=discord.Color.from_str("#607bff")
-                        ).add_field(
-                            name="Options",
-                            value=f"A) {answer_choices[0]}\nB) {answer_choices[1]}\nC) {answer_choices[2]}\nD) {answer_choices[3]}",
-                            inline=False
-                        ), view=view)
-                    return
-
-        async with aiosqlite.connect("database.db") as db:
-            cursor = await db.cursor()
-            await EconomyManager.add_money(interaction.user.id, job.salary)
-            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-            await cursor.execute("UPDATE last_used SET job=? WHERE user_id=?", (now_str, interaction.user.id))
-            await db.commit()
+        await EconomyManager.add_money(interaction.user.id, job.salary)
 
         embed = discord.Embed(
             title="Work Shift Complete!",
             description=f"You worked as a **{job.name}** and earned **{job.salary:,}$**!",
             color=discord.Color.green()
         )
-        embed.add_field(name="Next shift available", value=f"<t:{int((datetime.datetime.now() + datetime.timedelta(minutes=job.cooldown)).timestamp())}:R>", inline=True)
+        embed.add_field(name="Next shift available", value=f"<t:{int(next_shift.timestamp())}:R>", inline=True)
 
         await interaction.response.send_message(embed=embed)
         await DatabaseManager.update_cmd_used(interaction.user.id)

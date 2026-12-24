@@ -23,7 +23,7 @@ async def on_ready():
     await ExpeditionManager.load_all()
     await ItemManager.load_all()
     await JobManager.load_all()
-    await DatabaseManager.add_column_to_table("database.db","users", "job", "TIMESTAMP")
+    await DatabaseManager.add_column_to_table("database.db","users", "job", "TEXT")
     await DatabaseManager.add_column_to_table("database.db","last_used", "job", "TIMESTAMP")
     await DatabaseManager.add_column_to_table("database.db","last_used", "resign_cooldown", "TIMESTAMP")
 
